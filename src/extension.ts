@@ -62,7 +62,7 @@ function setStatus(state: "off" | "starting" | "on", detail?: string) {
 async function approve(kind: "write" | "command" | "grant", summary: string): Promise<boolean> {
   if (kind === "grant") {
     const pick = await Promise.race([
-      vscode.window.showWarningMessage(`网页 AI 申请临时只读访问工作区以外的文件夹:\n${summary}`, { modal: true }, "允许"),
+      vscode.window.showWarningMessage(`网页 AI 申请临时访问工作区以外的文件夹:\n${summary}`, { modal: true }, "允许"),
       new Promise<undefined>((ok) => setTimeout(() => ok(undefined), 180_000)),
     ]);
     const ok = pick === "允许";

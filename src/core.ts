@@ -15,6 +15,11 @@ import { shortInstructions, fullGuide, readProjectRules } from "./guide";
 export interface Host {
   /** Ask the user to approve a risky action. Resolve true to allow. */
   approve(kind: "write" | "command" | "grant", summary: string): Promise<boolean>;
+  /**
+   * Optional: grant dialog where the user can change the duration and the write permission.
+   * minutes = 0 means "until the bridge stops". Without it, approve("grant") is used as-is.
+   */
+  approveGrant?(req: { path: string; minutes: number; write: boolean; reason: string; summary: string }): Promise<{ ok: boolean; minutes: number; write: boolean }>;
   log(line: string): void;
   /** Optional editor diagnostics (errors/warnings). */
   diagnostics?(relPath?: string): Promise<string>;
@@ -36,11 +41,13 @@ export interface BridgeOptions {
   host: Host;
 }
 
-export const VERSION = "0.4.3";
+export const VERSION = "0.4.4";
 const GRANT_DEFAULT_MIN = 60;
-const GRANT_MAX_MIN = 480;
+const GRANT_MAX_MIN = 1440;
 
-export interface Grant { path: string; expires: number; reason: string }
+/** expires = Infinity means until the bridge stops. */
+export interface Grant { path: string; expires: number; reason: string; write: boolean }
+const fmtLeft = (g: Grant) => g.expires === Infinity ? "直到小球/灵桥停止" : `剩余 ${Math.ceil((g.expires - Date.now()) / 60_000)} 分钟`;
 const DEFAULT_IGNORE = ["**/node_modules/**", "**/.git/**", "**/dist/**", "**/out/**", "**/build/**", "**/.venv/**", "**/__pycache__/**"];
 const MAX_READ = 200_000; // chars per file read
 const MAX_OUT = 60_000; // chars of command output
@@ -91,11 +98,12 @@ export class Bridge {
     const abs = path.resolve(root, p || ".");
     const rel = path.relative(root, abs);
     if (!(rel.startsWith("..") || path.isAbsolute(rel))) return abs;
-    if (this.grantFor(abs)) {
-      if (write) throw new Error(`临时授权的文件夹是只读的，不能修改: ${p}`);
+    const g = this.grantFor(abs);
+    if (g) {
+      if (write && !g.write) throw new Error(`这个临时授权是只读的，不能修改: ${p}。需要修改请用 request_folder_access 重新申请 write:true`);
       return abs;
     }
-    throw new Error(`路径超出工作区: ${p}。如需研究其他文件夹，请用 request_folder_access 申请临时只读授权（用户批准后可用绝对路径访问）`);
+    throw new Error(`路径超出工作区: ${p}。如需研究其他文件夹，请用 request_folder_access 申请临时授权（用户批准后可用绝对路径访问）`);
   }
   rel(abs: string) {
     const r = path.relative(this.o.root, abs);
@@ -312,11 +320,12 @@ export class Bridge {
     }));
 
     mcp.registerTool("request_folder_access", {
-      description: "申请临时【只读】访问工作区以外的某个文件夹（例如研究另一个项目）。会在用户电脑上弹窗，用户批准后，在有效期内可用绝对路径对该文件夹使用 list_directory / find_files(dir) / search_text(dir) / read_file / read_files / file_info / get_download_link / read_binary。不能写入、删除或移动。到期自动收回，研究结束请调用 revoke_folder_access。",
+      description: "申请临时访问工作区以外的某个文件夹（例如研究另一个项目）。会在用户电脑上弹窗，用户可修改时长、决定是否给写入权限。批准后在有效期内用绝对路径访问：list_directory / find_files(dir) / search_text(dir) / read_file / read_files / file_info / get_download_link / read_binary；若批准了写入，还可 write_file / edit_file / delete_path / move_path / 上传（仍受用户的写入审批设置约束）。到期自动收回；想延长就再申请一次。研究结束请调用 revoke_folder_access。",
       inputSchema: {
         path: z.string().describe("要访问的文件夹绝对路径，例如 D:\\2024\\YJKS_9_0_0\\YJKAgent"),
-        minutes: z.number().int().min(1).max(GRANT_MAX_MIN).optional().describe(`有效期（分钟），默认 ${GRANT_DEFAULT_MIN}，最长 ${GRANT_MAX_MIN}`),
-        reason: z.string().optional().describe("一句话说明为什么要看这个文件夹，会显示给用户"),
+        minutes: z.number().int().min(0).max(GRANT_MAX_MIN).optional().describe(`建议时长（分钟），默认 ${GRANT_DEFAULT_MIN}，最长 ${GRANT_MAX_MIN}；0 表示直到小球停止。用户可以在弹窗里改`),
+        write: z.boolean().optional().describe("是否需要写入权限，默认 false（只读）。只在确实要修改那个文件夹时才申请"),
+        reason: z.string().optional().describe("一句话说明为什么要看/改这个文件夹，会显示给用户"),
       },
     }, async (a) => guard("request_folder_access", a, async () => {
       if (!path.isAbsolute(a.path)) throw new Error("请填绝对路径，例如 D:\\项目\\某文件夹");
@@ -325,28 +334,40 @@ export class Bridge {
       try { st = await fsp.stat(abs); } catch { throw new Error("文件夹不存在: " + abs); }
       if (!st.isDirectory()) throw new Error("不是文件夹: " + abs);
       if (path.parse(abs).root === abs) throw new Error("不能授权整个磁盘根目录，请指定具体文件夹");
+      const wantWrite = !!a.write;
+      if (wantWrite && !o.allowWrite) throw new Error("用户在设置里关闭了写入权限，只能申请只读");
       const minutes = a.minutes ?? GRANT_DEFAULT_MIN;
       const existing = this.grantFor(abs);
-      if (existing && existing.expires - Date.now() >= minutes * 60_000) {
-        return text(`已在授权范围内（${existing.path}），剩余 ${Math.ceil((existing.expires - Date.now()) / 60_000)} 分钟，直接用绝对路径访问即可。`);
+      const left = existing ? existing.expires - Date.now() : 0;
+      if (existing && (existing.write || !wantWrite) && (left === Infinity || (minutes !== 0 && left >= minutes * 60_000))) {
+        return text(`已在授权范围内（${existing.path}，${existing.write ? "读写" : "只读"}，${fmtLeft(existing)}），直接用绝对路径访问即可。`);
       }
-      const summary = `文件夹: ${abs}\n权限: 只读（可浏览、搜索、读取、下载；不能修改）\n有效期: ${minutes} 分钟，到期自动收回\n原因: ${a.reason || "（未说明）"}`;
-      if (!(await o.host.approve("grant", summary))) throw new Error("用户拒绝了这次临时授权，不要重复申请，请询问用户");
+      const durText = (m: number) => m === 0 ? "直到小球停止" : `${m} 分钟`;
+      const reason = a.reason || "（未说明）";
+      const summary = `文件夹: ${abs}\n权限: ${wantWrite ? "读写（可修改、删除、移动其中文件）" : "只读（可浏览、搜索、读取、下载；不能修改）"}\n时长: ${durText(minutes)}，到期自动收回\n原因: ${reason}`;
+      let res: { ok: boolean; minutes: number; write: boolean };
+      if (o.host.approveGrant) res = await o.host.approveGrant({ path: abs, minutes, write: wantWrite, reason, summary });
+      else res = { ok: await o.host.approve("grant", summary), minutes, write: wantWrite };
+      if (!res.ok) throw new Error("用户拒绝了这次临时授权，不要重复申请，请询问用户");
+      const m = Math.max(0, Math.min(GRANT_MAX_MIN, Math.floor(res.minutes)));
+      const w = !!res.write && o.allowWrite;
       this.grants = this.activeGrants().filter((g) => g.path !== abs);
-      const g: Grant = { path: abs, expires: Date.now() + minutes * 60_000, reason: a.reason || "" };
+      const g: Grant = { path: abs, expires: m === 0 ? Infinity : Date.now() + m * 60_000, reason: a.reason || "", write: w };
       this.grants.push(g);
-      o.host.log(`🔓 临时只读授权: ${abs}（${minutes} 分钟）`);
-      return text(`已获得临时只读授权：${abs}\n有效至 ${new Date(g.expires).toLocaleString("zh-CN", { hour12: false })}（${minutes} 分钟）。\n用法：路径填绝对路径，例如 list_directory {"path":"${abs.replace(/\\/g, "\\\\")}"}；find_files / search_text 用 dir 参数。研究结束请调用 revoke_folder_access。`);
+      o.host.log(`🔓 临时${w ? "读写" : "只读"}授权: ${abs}（${durText(m)}）`);
+      const until = g.expires === Infinity ? "直到小球停止" : `有效至 ${new Date(g.expires).toLocaleString("zh-CN", { hour12: false })}（${m} 分钟）`;
+      const changed = (m !== minutes || w !== wantWrite) ? `\n注意：用户调整了授权（申请 ${durText(minutes)}${wantWrite ? "读写" : "只读"}，批准 ${durText(m)}${w ? "读写" : "只读"}）。` : "";
+      return text(`已获得临时${w ? "读写" : "只读"}授权：${abs}\n${until}。${changed}\n用法：路径填绝对路径，例如 list_directory {"path":"${abs.replace(/\\/g, "\\\\")}"}；find_files / search_text 用 dir 参数。${w ? "写入操作仍可能弹窗审批。" : ""}研究结束请调用 revoke_folder_access。`);
     }));
 
     mcp.registerTool("list_folder_access", {
-      description: "查看当前有效的临时只读授权文件夹及剩余时间。",
+      description: "查看当前有效的临时授权文件夹、权限（只读/读写）及剩余时间。",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     }, async () => guard("list_folder_access", {}, async () => {
       const gs = this.activeGrants();
       if (!gs.length) return text("当前没有临时授权的文件夹。");
-      return text(gs.map((g) => `${g.path}  剩余 ${Math.ceil((g.expires - Date.now()) / 60_000)} 分钟${g.reason ? "  原因: " + g.reason : ""}`).join("\n"));
+      return text(gs.map((g) => `${g.path}  ${g.write ? "读写" : "只读"}  ${fmtLeft(g)}${g.reason ? "  原因: " + g.reason : ""}`).join("\n"));
     }));
 
     mcp.registerTool("revoke_folder_access", {
@@ -405,6 +426,7 @@ export class Bridge {
     }, async (a) => guard("delete_path", a, async () => {
       const abs = this.resolve(a.path, true);
       if (abs === path.resolve(o.root)) throw new Error("不能删除工作区根目录");
+      if (this.grants.some((g) => g.path === abs)) throw new Error("不能删除临时授权的文件夹本身");
       await checkWrite(`删除 ${this.rel(abs)}`);
       await fsp.rm(abs, { recursive: true, force: false });
       return text(`已删除 ${this.rel(abs)}`);
