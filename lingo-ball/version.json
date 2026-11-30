@@ -1,5 +1,5 @@
 {
-  "version": "0.1.6",
-  "zip": "release/LingoBall-0.1.6.zip",
-  "notes": "新增整文件下载/上传直链（get_download_link，支持断点续传）、file_info 校验、read_binary；界面同 0.1.3"
+  "version": "0.1.7",
+  "zip": "release/LingoBall-0.1.7.zip",
+  "notes": "新增临时只读授权：AI 可申请访问工作区以外的文件夹，你在弹窗里批准，到期自动收回；界面同 0.1.3"
 }

@@ -59,7 +59,16 @@ function setStatus(state: "off" | "starting" | "on", detail?: string) {
   status.show();
 }
 
-async function approve(kind: "write" | "command", summary: string): Promise<boolean> {
+async function approve(kind: "write" | "command" | "grant", summary: string): Promise<boolean> {
+  if (kind === "grant") {
+    const pick = await Promise.race([
+      vscode.window.showWarningMessage(`网页 AI 申请临时只读访问工作区以外的文件夹:\n${summary}`, { modal: true }, "允许"),
+      new Promise<undefined>((ok) => setTimeout(() => ok(undefined), 180_000)),
+    ]);
+    const ok = pick === "允许";
+    log(`${ok ? "已允许" : "已拒绝"}临时授权: ${summary.split("\n")[0]}`);
+    return ok;
+  }
   if (sessionAllow[kind]) return true;
   const title = kind === "command" ? "网页 AI 想运行命令" : "网页 AI 想修改文件";
   const pick = await Promise.race([

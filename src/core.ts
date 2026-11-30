@@ -14,7 +14,7 @@ import { shortInstructions, fullGuide, readProjectRules } from "./guide";
 
 export interface Host {
   /** Ask the user to approve a risky action. Resolve true to allow. */
-  approve(kind: "write" | "command", summary: string): Promise<boolean>;
+  approve(kind: "write" | "command" | "grant", summary: string): Promise<boolean>;
   log(line: string): void;
   /** Optional editor diagnostics (errors/warnings). */
   diagnostics?(relPath?: string): Promise<string>;
@@ -36,7 +36,11 @@ export interface BridgeOptions {
   host: Host;
 }
 
-export const VERSION = "0.4.2";
+export const VERSION = "0.4.3";
+const GRANT_DEFAULT_MIN = 60;
+const GRANT_MAX_MIN = 480;
+
+export interface Grant { path: string; expires: number; reason: string }
 const DEFAULT_IGNORE = ["**/node_modules/**", "**/.git/**", "**/dist/**", "**/out/**", "**/build/**", "**/.venv/**", "**/__pycache__/**"];
 const MAX_READ = 200_000; // chars per file read
 const MAX_OUT = 60_000; // chars of command output
@@ -59,16 +63,44 @@ export class Bridge {
   publicBase = "";
   constructor(private o: BridgeOptions) {}
 
-  /** Resolve a user path inside the workspace root; throw if it escapes. */
-  resolve(p: string): string {
+  /** Temporary read-only folders the user approved (kept for the life of this process). */
+  grants: Grant[] = [];
+
+  activeGrants(): Grant[] {
+    const now = Date.now();
+    const gone = this.grants.filter((g) => g.expires <= now);
+    for (const g of gone) this.o.host.log(`⌛ 临时授权已到期收回: ${g.path}`);
+    if (gone.length) this.grants = this.grants.filter((g) => g.expires > now);
+    return this.grants;
+  }
+  private grantFor(abs: string): Grant | undefined {
+    const norm = (x: string) => (process.platform === "win32" ? x.toLowerCase() : x);
+    return this.activeGrants().find((g) => {
+      const rel = path.relative(norm(g.path), norm(abs));
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+  }
+
+  /**
+   * Resolve a path. Relative paths live in the workspace root. An absolute path is
+   * accepted only inside the root, or inside a temporary folder the user approved
+   * (read-only: write=true is refused there).
+   */
+  resolve(p: string, write = false): string {
     const root = path.resolve(this.o.root);
     const abs = path.resolve(root, p || ".");
     const rel = path.relative(root, abs);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) throw new Error(`路径超出工作区: ${p}`);
-    return abs;
+    if (!(rel.startsWith("..") || path.isAbsolute(rel))) return abs;
+    if (this.grantFor(abs)) {
+      if (write) throw new Error(`临时授权的文件夹是只读的，不能修改: ${p}`);
+      return abs;
+    }
+    throw new Error(`路径超出工作区: ${p}。如需研究其他文件夹，请用 request_folder_access 申请临时只读授权（用户批准后可用绝对路径访问）`);
   }
   rel(abs: string) {
-    return path.relative(this.o.root, abs).split(path.sep).join("/") || ".";
+    const r = path.relative(this.o.root, abs);
+    if (r.startsWith("..") || path.isAbsolute(r)) return abs; // inside a temporary grant: show absolute path
+    return r.split(path.sep).join("/") || ".";
   }
 
   buildMcp(): McpServer {
@@ -169,10 +201,14 @@ export class Bridge {
 
     mcp.registerTool("find_files", {
       description: "按 glob 模式查找文件，例如 **/*.ts 或 src/**/index.*。默认忽略 node_modules、.git 等。",
-      inputSchema: { pattern: z.string(), limit: z.number().int().min(1).max(2000).optional() },
+      inputSchema: {
+        pattern: z.string(),
+        dir: z.string().optional().describe("在哪个目录下找，默认工作区根目录；可填临时授权文件夹的绝对路径"),
+        limit: z.number().int().min(1).max(2000).optional(),
+      },
       annotations: { readOnlyHint: true },
     }, async (a) => guard("find_files", a, async () => {
-      const files = await fg(a.pattern, { cwd: o.root, ignore: DEFAULT_IGNORE, dot: true, onlyFiles: true, suppressErrors: true });
+      const files = await fg(a.pattern, { cwd: this.resolve(a.dir ?? "."), ignore: DEFAULT_IGNORE, dot: true, onlyFiles: true, suppressErrors: true });
       const lim = a.limit ?? 300;
       return text(files.slice(0, lim).join("\n") + (files.length > lim ? `\n…共 ${files.length} 个，仅显示 ${lim} 个` : "") || "没有匹配的文件");
     }));
@@ -184,18 +220,20 @@ export class Bridge {
         regex: z.boolean().optional().describe("按正则搜索，默认 false"),
         case_sensitive: z.boolean().optional(),
         include: z.string().optional().describe("限定文件的 glob，默认 **/*"),
+        dir: z.string().optional().describe("在哪个目录下搜，默认工作区根目录；可填临时授权文件夹的绝对路径"),
         max_results: z.number().int().min(1).max(1000).optional(),
       },
       annotations: { readOnlyHint: true },
     }, async (a) => guard("search_text", a, async () => {
       const flags = a.case_sensitive ? "" : "i";
       const re = a.regex ? new RegExp(a.query, flags) : new RegExp(a.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
-      const files = await fg(a.include ?? "**/*", { cwd: o.root, ignore: DEFAULT_IGNORE, dot: false, onlyFiles: true, suppressErrors: true });
+      const base = this.resolve(a.dir ?? ".");
+      const files = await fg(a.include ?? "**/*", { cwd: base, ignore: DEFAULT_IGNORE, dot: false, onlyFiles: true, suppressErrors: true });
       const max = a.max_results ?? 200;
       const out: string[] = [];
       for (const f of files) {
         if (out.length >= max) break;
-        const abs = path.join(o.root, f);
+        const abs = path.join(base, f);
         let st: fs.Stats;
         try { st = await fsp.stat(abs); } catch { continue; }
         if (st.size > 2_000_000) continue;
@@ -204,7 +242,7 @@ export class Bridge {
         if (buf.subarray(0, 8000).includes(0)) continue; // binary
         const lines = buf.toString("utf8").split(/\r?\n/);
         for (let i = 0; i < lines.length && out.length < max; i++) {
-          if (re.test(lines[i])) out.push(`${f}:${i + 1}: ${lines[i].slice(0, 300)}`);
+          if (re.test(lines[i])) out.push(`${this.rel(abs)}:${i + 1}: ${lines[i].slice(0, 300)}`);
         }
       }
       return text(out.join("\n") || "没有找到匹配");
@@ -273,6 +311,56 @@ export class Bridge {
       return text(`${this.rel(abs)} (共 ${lines.length} 行，显示 ${s + 1}-${e})\n` + clip(body, MAX_READ));
     }));
 
+    mcp.registerTool("request_folder_access", {
+      description: "申请临时【只读】访问工作区以外的某个文件夹（例如研究另一个项目）。会在用户电脑上弹窗，用户批准后，在有效期内可用绝对路径对该文件夹使用 list_directory / find_files(dir) / search_text(dir) / read_file / read_files / file_info / get_download_link / read_binary。不能写入、删除或移动。到期自动收回，研究结束请调用 revoke_folder_access。",
+      inputSchema: {
+        path: z.string().describe("要访问的文件夹绝对路径，例如 D:\\2024\\YJKS_9_0_0\\YJKAgent"),
+        minutes: z.number().int().min(1).max(GRANT_MAX_MIN).optional().describe(`有效期（分钟），默认 ${GRANT_DEFAULT_MIN}，最长 ${GRANT_MAX_MIN}`),
+        reason: z.string().optional().describe("一句话说明为什么要看这个文件夹，会显示给用户"),
+      },
+    }, async (a) => guard("request_folder_access", a, async () => {
+      if (!path.isAbsolute(a.path)) throw new Error("请填绝对路径，例如 D:\\项目\\某文件夹");
+      const abs = path.resolve(a.path);
+      let st: fs.Stats;
+      try { st = await fsp.stat(abs); } catch { throw new Error("文件夹不存在: " + abs); }
+      if (!st.isDirectory()) throw new Error("不是文件夹: " + abs);
+      if (path.parse(abs).root === abs) throw new Error("不能授权整个磁盘根目录，请指定具体文件夹");
+      const minutes = a.minutes ?? GRANT_DEFAULT_MIN;
+      const existing = this.grantFor(abs);
+      if (existing && existing.expires - Date.now() >= minutes * 60_000) {
+        return text(`已在授权范围内（${existing.path}），剩余 ${Math.ceil((existing.expires - Date.now()) / 60_000)} 分钟，直接用绝对路径访问即可。`);
+      }
+      const summary = `文件夹: ${abs}\n权限: 只读（可浏览、搜索、读取、下载；不能修改）\n有效期: ${minutes} 分钟，到期自动收回\n原因: ${a.reason || "（未说明）"}`;
+      if (!(await o.host.approve("grant", summary))) throw new Error("用户拒绝了这次临时授权，不要重复申请，请询问用户");
+      this.grants = this.activeGrants().filter((g) => g.path !== abs);
+      const g: Grant = { path: abs, expires: Date.now() + minutes * 60_000, reason: a.reason || "" };
+      this.grants.push(g);
+      o.host.log(`🔓 临时只读授权: ${abs}（${minutes} 分钟）`);
+      return text(`已获得临时只读授权：${abs}\n有效至 ${new Date(g.expires).toLocaleString("zh-CN", { hour12: false })}（${minutes} 分钟）。\n用法：路径填绝对路径，例如 list_directory {"path":"${abs.replace(/\\/g, "\\\\")}"}；find_files / search_text 用 dir 参数。研究结束请调用 revoke_folder_access。`);
+    }));
+
+    mcp.registerTool("list_folder_access", {
+      description: "查看当前有效的临时只读授权文件夹及剩余时间。",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    }, async () => guard("list_folder_access", {}, async () => {
+      const gs = this.activeGrants();
+      if (!gs.length) return text("当前没有临时授权的文件夹。");
+      return text(gs.map((g) => `${g.path}  剩余 ${Math.ceil((g.expires - Date.now()) / 60_000)} 分钟${g.reason ? "  原因: " + g.reason : ""}`).join("\n"));
+    }));
+
+    mcp.registerTool("revoke_folder_access", {
+      description: "研究结束后主动收回临时授权。path 不填则收回全部。",
+      inputSchema: { path: z.string().optional() },
+    }, async (a) => guard("revoke_folder_access", a, async () => {
+      const before = this.activeGrants().length;
+      if (a.path) { const abs = path.resolve(a.path); this.grants = this.grants.filter((g) => g.path !== abs); }
+      else this.grants = [];
+      const n = before - this.grants.length;
+      if (n) o.host.log(`🔒 已收回 ${n} 个临时授权`);
+      return text(n ? `已收回 ${n} 个临时授权。` : "没有匹配的临时授权。");
+    }));
+
     const checkWrite = async (summary: string) => {
       if (!o.allowWrite) throw new Error("用户在设置里关闭了写入权限");
       if (o.approveWrite && !(await o.host.approve("write", summary))) throw new Error("用户拒绝了这次修改");
@@ -283,7 +371,7 @@ export class Bridge {
       inputSchema: { path: z.string(), content: z.string() },
       annotations: { destructiveHint: true },
     }, async (a) => guard("write_file", { path: a.path, bytes: a.content.length }, async () => {
-      const abs = this.resolve(a.path);
+      const abs = this.resolve(a.path, true);
       const existed = fs.existsSync(abs);
       await checkWrite(`${existed ? "覆盖" : "新建"} ${this.rel(abs)}（${a.content.length} 字符）`);
       await fsp.mkdir(path.dirname(abs), { recursive: true });
@@ -296,7 +384,7 @@ export class Bridge {
       inputSchema: { path: z.string(), old_text: z.string(), new_text: z.string(), replace_all: z.boolean().optional() },
       annotations: { destructiveHint: true },
     }, async (a) => guard("edit_file", { path: a.path }, async () => {
-      const abs = this.resolve(a.path);
+      const abs = this.resolve(a.path, true);
       let raw = await fsp.readFile(abs, "utf8");
       const crlf = raw.includes("\r\n");
       let oldT = a.old_text, newT = a.new_text;
@@ -315,7 +403,7 @@ export class Bridge {
       inputSchema: { path: z.string() },
       annotations: { destructiveHint: true },
     }, async (a) => guard("delete_path", a, async () => {
-      const abs = this.resolve(a.path);
+      const abs = this.resolve(a.path, true);
       if (abs === path.resolve(o.root)) throw new Error("不能删除工作区根目录");
       await checkWrite(`删除 ${this.rel(abs)}`);
       await fsp.rm(abs, { recursive: true, force: false });
@@ -327,7 +415,7 @@ export class Bridge {
       inputSchema: { from: z.string(), to: z.string() },
       annotations: { destructiveHint: true },
     }, async (a) => guard("move_path", a, async () => {
-      const from = this.resolve(a.from), to = this.resolve(a.to);
+      const from = this.resolve(a.from, true), to = this.resolve(a.to, true);
       await checkWrite(`移动 ${this.rel(from)} → ${this.rel(to)}`);
       await fsp.mkdir(path.dirname(to), { recursive: true });
       await fsp.rename(from, to);
@@ -384,7 +472,7 @@ export class Bridge {
     const o = this.o;
     const p = url.searchParams.get("path") ?? "";
     let abs: string;
-    try { abs = this.resolve(p); } catch (e: any) { res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }).end(String(e.message)); return; }
+    try { abs = this.resolve(p, url.pathname === this.upPath); } catch (e: any) { res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }).end(String(e.message)); return; }
     if (url.pathname === this.upPath) {
       if (req.method !== "PUT" && req.method !== "POST") { res.writeHead(405, { Allow: "PUT" }).end(); return; }
       if (!o.allowWrite) { res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("用户关闭了写入权限"); return; }
