@@ -39,9 +39,11 @@ export interface BridgeOptions {
   approveCommand: boolean;
   commandTimeoutSec: number;
   host: Host;
+  /** Optional file to keep timed folder grants across restarts (updates, reconnects). */
+  grantsFile?: string;
 }
 
-export const VERSION = "0.4.4";
+export const VERSION = "0.4.5";
 const GRANT_DEFAULT_MIN = 60;
 const GRANT_MAX_MIN = 1440;
 
@@ -68,17 +70,33 @@ export class Bridge {
   private server?: http.Server;
   /** Public base URL (tunnel), set by the host after the tunnel is up. */
   publicBase = "";
-  constructor(private o: BridgeOptions) {}
+  constructor(private o: BridgeOptions) {
+    if (o.grantsFile) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(o.grantsFile, "utf8")) as Grant[];
+        this.grants = saved.filter((g) => g && typeof g.path === "string" && typeof g.expires === "number" && g.expires > Date.now() && fs.existsSync(g.path))
+          .map((g) => ({ path: g.path, expires: g.expires, reason: g.reason || "", write: !!g.write && o.allowWrite }));
+      } catch { /* none saved */ }
+    }
+  }
 
-  /** Temporary read-only folders the user approved (kept for the life of this process). */
+  /** Temporary folders the user approved. Timed ones survive restarts when grantsFile is set. */
   grants: Grant[] = [];
 
+  private saveGrants() {
+    if (!this.o.grantsFile) return;
+    try { fs.writeFileSync(this.o.grantsFile, JSON.stringify(this.grants.filter((g) => g.expires !== Infinity))); } catch { /* ignore */ }
+  }
   activeGrants(): Grant[] {
     const now = Date.now();
     const gone = this.grants.filter((g) => g.expires <= now);
     for (const g of gone) this.o.host.log(`⌛ 临时授权已到期收回: ${g.path}`);
-    if (gone.length) this.grants = this.grants.filter((g) => g.expires > now);
+    if (gone.length) { this.grants = this.grants.filter((g) => g.expires > now); this.saveGrants(); }
     return this.grants;
+  }
+  /** One line per active grant, for instructions and error messages. */
+  grantsText(): string {
+    return this.activeGrants().map((g) => `${g.path}（${g.write ? "读写" : "只读"}，${fmtLeft(g)}）`).join("；");
   }
   private grantFor(abs: string): Grant | undefined {
     const norm = (x: string) => (process.platform === "win32" ? x.toLowerCase() : x);
@@ -100,10 +118,11 @@ export class Bridge {
     if (!(rel.startsWith("..") || path.isAbsolute(rel))) return abs;
     const g = this.grantFor(abs);
     if (g) {
-      if (write && !g.write) throw new Error(`这个临时授权是只读的，不能修改: ${p}。需要修改请用 request_folder_access 重新申请 write:true`);
+      if (write && !g.write) throw new Error(`${g.path} 目前是只读授权，不能修改: ${p}。需要修改请用 request_folder_access 申请 write:true（用户批准后升级为读写）`);
       return abs;
     }
-    throw new Error(`路径超出工作区: ${p}。如需研究其他文件夹，请用 request_folder_access 申请临时授权（用户批准后可用绝对路径访问）`);
+    const gt = this.grantsText();
+    throw new Error(`路径超出工作区: ${p}。${gt ? `当前已授权的文件夹：${gt}，这些文件夹及其子文件夹可直接用绝对路径访问。` : ""}如需访问其他文件夹，请用 request_folder_access 申请（用户批准后可用绝对路径访问）`);
   }
   rel(abs: string) {
     const r = path.relative(this.o.root, abs);
@@ -114,7 +133,7 @@ export class Bridge {
   buildMcp(): McpServer {
     const o = this.o;
     const mcp = new McpServer({ name: "lingo-bridge", version: VERSION }, {
-      instructions: shortInstructions(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand }),
+      instructions: shortInstructions(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText() }),
     });
 
     const guard = async <T>(name: string, args: unknown, fn: () => Promise<T>) => {
@@ -132,7 +151,7 @@ export class Bridge {
       description: "【第一次使用必读】获取灵桥的完整使用说明：环境、推荐工作流程、规则、工具一览和本项目的规则文件。",
       inputSchema: {},
       annotations: { readOnlyHint: true },
-    }, async () => guard("get_usage_guide", {}, async () => text(fullGuide(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand }))));
+    }, async () => guard("get_usage_guide", {}, async () => text(fullGuide(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText() }))));
 
     mcp.registerTool("get_workspace_info", {
       description: "获取工作区概况：系统、命令行、根目录文件、识别出的项目类型、git 分支、规则文件。了解新项目时先调用。",
@@ -165,6 +184,7 @@ export class Bridge {
         `项目类型: ${kinds.join("；") || "未识别（可能是空项目）"}`,
         `git 分支: ${branch}`,
         `规则文件: ${rules ? rules.file : "无"}`,
+        `临时授权的外部文件夹: ${this.grantsText() || "无"}`,
         `权限: 写入${o.allowWrite ? "开" : "关"}，命令${o.allowCommand ? "开" : "关"}，写入需审批${o.approveWrite ? "是" : "否"}，命令需审批${o.approveCommand ? "是" : "否"}`,
         `根目录内容:`,
         top.join("\n") || "(空)",
@@ -320,11 +340,11 @@ export class Bridge {
     }));
 
     mcp.registerTool("request_folder_access", {
-      description: "申请临时访问工作区以外的某个文件夹（例如研究另一个项目）。会在用户电脑上弹窗，用户可修改时长、决定是否给写入权限。批准后在有效期内用绝对路径访问：list_directory / find_files(dir) / search_text(dir) / read_file / read_files / file_info / get_download_link / read_binary；若批准了写入，还可 write_file / edit_file / delete_path / move_path / 上传（仍受用户的写入审批设置约束）。到期自动收回；想延长就再申请一次。研究结束请调用 revoke_folder_access。",
+      description: "申请访问工作区以外的某个文件夹（例如另一个项目）。会在用户电脑上弹窗，由用户决定时长和是否给写入。【重要】一个文件夹批准一次，在有效期内它和它所有子文件夹都能直接用绝对路径访问，不需要也不要为同一文件夹或其子文件夹再次申请；不确定时先看 list_folder_access。默认申请读写（推进项目通常需要修改文件）；只看不改时才传 write:false。批准后可用：list_directory / find_files(dir) / search_text(dir) / read_file / read_files / file_info / get_download_link / read_binary，读写授权还可用 write_file / edit_file / delete_path / move_path / 上传。不要主动收回授权，到期会自动失效。",
       inputSchema: {
         path: z.string().describe("要访问的文件夹绝对路径，例如 D:\\2024\\YJKS_9_0_0\\YJKAgent"),
         minutes: z.number().int().min(0).max(GRANT_MAX_MIN).optional().describe(`建议时长（分钟），默认 ${GRANT_DEFAULT_MIN}，最长 ${GRANT_MAX_MIN}；0 表示直到小球停止。用户可以在弹窗里改`),
-        write: z.boolean().optional().describe("是否需要写入权限，默认 false（只读）。只在确实要修改那个文件夹时才申请"),
+        write: z.boolean().optional().describe("是否需要写入权限，默认 true（读写）。只看不改时才设 false"),
         reason: z.string().optional().describe("一句话说明为什么要看/改这个文件夹，会显示给用户"),
       },
     }, async (a) => guard("request_folder_access", a, async () => {
@@ -334,13 +354,13 @@ export class Bridge {
       try { st = await fsp.stat(abs); } catch { throw new Error("文件夹不存在: " + abs); }
       if (!st.isDirectory()) throw new Error("不是文件夹: " + abs);
       if (path.parse(abs).root === abs) throw new Error("不能授权整个磁盘根目录，请指定具体文件夹");
-      const wantWrite = !!a.write;
-      if (wantWrite && !o.allowWrite) throw new Error("用户在设置里关闭了写入权限，只能申请只读");
+      const wantWrite = a.write !== false && o.allowWrite;
       const minutes = a.minutes ?? GRANT_DEFAULT_MIN;
       const existing = this.grantFor(abs);
-      const left = existing ? existing.expires - Date.now() : 0;
-      if (existing && (existing.write || !wantWrite) && (left === Infinity || (minutes !== 0 && left >= minutes * 60_000))) {
-        return text(`已在授权范围内（${existing.path}，${existing.write ? "读写" : "只读"}，${fmtLeft(existing)}），直接用绝对路径访问即可。`);
+      // Already covered: never prompt again for the same folder or a subfolder, whatever duration or reason is asked.
+      // Only a read-only grant asked to become writable goes back to the user.
+      if (existing && (existing.write || !wantWrite)) {
+        return text(`无需再次申请：${abs} 已在授权范围内（${existing.path}，${existing.write ? "读写" : "只读"}，${fmtLeft(existing)}），直接用绝对路径访问即可。不要为它或它的子文件夹重复申请。`);
       }
       const durText = (m: number) => m === 0 ? "直到小球停止" : `${m} 分钟`;
       const reason = a.reason || "（未说明）";
@@ -351,13 +371,15 @@ export class Bridge {
       if (!res.ok) throw new Error("用户拒绝了这次临时授权，不要重复申请，请询问用户");
       const m = Math.max(0, Math.min(GRANT_MAX_MIN, Math.floor(res.minutes)));
       const w = !!res.write && o.allowWrite;
-      this.grants = this.activeGrants().filter((g) => g.path !== abs);
+      // A new grant replaces any grant for the same folder or a subfolder of it.
+      this.grants = this.activeGrants().filter((x) => { const r = path.relative(abs.toLowerCase(), x.path.toLowerCase()); return !(r === "" || (!r.startsWith("..") && !path.isAbsolute(r))); });
       const g: Grant = { path: abs, expires: m === 0 ? Infinity : Date.now() + m * 60_000, reason: a.reason || "", write: w };
       this.grants.push(g);
+      this.saveGrants();
       o.host.log(`🔓 临时${w ? "读写" : "只读"}授权: ${abs}（${durText(m)}）`);
       const until = g.expires === Infinity ? "直到小球停止" : `有效至 ${new Date(g.expires).toLocaleString("zh-CN", { hour12: false })}（${m} 分钟）`;
       const changed = (m !== minutes || w !== wantWrite) ? `\n注意：用户调整了授权（申请 ${durText(minutes)}${wantWrite ? "读写" : "只读"}，批准 ${durText(m)}${w ? "读写" : "只读"}）。` : "";
-      return text(`已获得临时${w ? "读写" : "只读"}授权：${abs}\n${until}。${changed}\n用法：路径填绝对路径，例如 list_directory {"path":"${abs.replace(/\\/g, "\\\\")}"}；find_files / search_text 用 dir 参数。${w ? "写入操作仍可能弹窗审批。" : ""}研究结束请调用 revoke_folder_access。`);
+      return text(`已获得临时${w ? "读写" : "只读"}授权：${abs}\n${until}。${changed}\n用法：路径填绝对路径，例如 list_directory {"path":"${abs.replace(/\\/g, "\\\\")}"}；find_files / search_text 用 dir 参数。${w ? "写入操作仍可能按用户设置弹窗审批。" : ""}有效期内这个文件夹及其子文件夹都不需要再申请。`);
     }));
 
     mcp.registerTool("list_folder_access", {
@@ -371,12 +393,13 @@ export class Bridge {
     }));
 
     mcp.registerTool("revoke_folder_access", {
-      description: "研究结束后主动收回临时授权。path 不填则收回全部。",
+      description: "收回临时授权。只在用户明确要求收回时调用，平时不要调用（到期会自动失效）。path 不填则收回全部。",
       inputSchema: { path: z.string().optional() },
     }, async (a) => guard("revoke_folder_access", a, async () => {
       const before = this.activeGrants().length;
       if (a.path) { const abs = path.resolve(a.path); this.grants = this.grants.filter((g) => g.path !== abs); }
       else this.grants = [];
+      this.saveGrants();
       const n = before - this.grants.length;
       if (n) o.host.log(`🔒 已收回 ${n} 个临时授权`);
       return text(n ? `已收回 ${n} 个临时授权。` : "没有匹配的临时授权。");

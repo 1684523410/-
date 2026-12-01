@@ -18,18 +18,18 @@ export function readProjectRules(root: string, max = 12000): { file: string; tex
   return undefined;
 }
 
-export function shortInstructions(root: string, opts: { allowWrite: boolean; allowCommand: boolean }) {
+export function shortInstructions(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string }) {
   const win = process.platform === "win32";
   const rules = readProjectRules(root);
   return [
     `你通过「灵桥 Lingo Bridge」连接到用户本地电脑上的 VS Code 工作区。根目录: ${root}；系统: ${win ? "Windows" : process.platform}；命令行: ${win ? "PowerShell（用 ; 分隔命令，不要用 &&；路径用反斜杠或引号包起来）" : "bash"}。`,
-    `开始任何任务前，先调用 get_usage_guide 读一遍完整使用说明（只需一次）。所有路径都相对于工作区根目录。需要研究根目录以外的文件夹时，用 request_folder_access 申请临时授权（默认只读，需要修改时加 write:true；用户弹窗批准并可改时长），批准后用绝对路径访问；不要用命令行绕过。`,
+    `开始任何任务前，先调用 get_usage_guide 读一遍完整使用说明（只需一次）。所有路径都相对于工作区根目录。需要研究根目录以外的文件夹时，用 request_folder_access 申请（默认读写，用户弹窗批准并决定时长），批准后用绝对路径访问；同一文件夹及其子文件夹有效期内只申请一次；不要用命令行绕过。${opts.grants ? `\n当前已授权、可直接用绝对路径访问的外部文件夹：${opts.grants}（不要重复申请）。` : ""}`,
     `权限：写文件${opts.allowWrite ? "已开启" : "已关闭"}，运行命令${opts.allowCommand ? "已开启" : "已关闭"}。用户可能会在 VS Code 里弹窗审批你的操作，被拒绝时不要重复尝试，换个方式或询问用户。`,
     rules ? `本项目有规则文件 ${rules.file}，必须遵守，内容如下：\n${rules.text}` : `本项目没有规则文件（可建议用户运行“灵桥: 创建项目规则文件”）。`,
   ].join("\n");
 }
 
-export function fullGuide(root: string, opts: { allowWrite: boolean; allowCommand: boolean }) {
+export function fullGuide(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string }) {
   const win = process.platform === "win32";
   const rules = readProjectRules(root);
   return `# 灵桥 Lingo Bridge 使用说明（给 AI 看）
@@ -39,6 +39,7 @@ export function fullGuide(root: string, opts: { allowWrite: boolean; allowComman
 - 系统：${win ? "Windows" : process.platform}
 - run_command 使用：${win ? "Windows PowerShell 5.1。多条命令用 `;` 分隔（不支持 `&&`）；环境变量写 `$env:NAME`；输出已设为 UTF-8。" : "bash -lc"}
 - 写文件：${opts.allowWrite ? "允许" : "禁止"}；运行命令：${opts.allowCommand ? "允许" : "禁止"}
+- 已授权的外部文件夹：${opts.grants || "无"}
 
 ## 推荐工作流程
 1. **了解项目**：get_workspace_info（概况、项目类型、git 分支）→ list_directory / find_files → search_text 定位代码 → read_files 一次读多个相关文件。
@@ -48,7 +49,7 @@ export function fullGuide(root: string, opts: { allowWrite: boolean; allowComman
 5. **汇报**：长任务每完成一个阶段调用 report_progress；结束时用 open_in_editor 打开最关键的文件给用户看，并总结改了哪些文件。
 
 ## 规则
-- 只在工作区内操作；需要看工作区以外的文件夹（比如另一个项目）时，调用 request_folder_access 申请临时授权（默认只读，确需修改才加 write:true），用户批准后用绝对路径访问，结束后 revoke_folder_access；不要用 run_command 绕过边界。不要删除或移动用户没让你动的文件；delete_path 前先确认。
+- 只在工作区内操作；需要看工作区以外的文件夹（比如另一个项目）时，调用 request_folder_access 申请（默认读写），用户批准后用绝对路径访问。一个文件夹批准一次，有效期内它和所有子文件夹都能直接用，不要换理由重复申请，也不要主动 revoke_folder_access；不要用 run_command 绕过边界。不要删除或移动用户没让你动的文件；delete_path 前先确认。
 - 不要运行破坏性命令（格式化磁盘、rm -rf /、git push --force、git reset --hard 等），除非用户明确要求。
 - 长时间运行的程序（开发服务器、监听进程）用 run_command 的 background=true。
 - 安装依赖前告诉用户；国内网络下 npm/pip 可能较慢，可建议镜像（npm --registry=https://registry.npmmirror.com，pip -i https://pypi.tuna.tsinghua.edu.cn/simple）。
@@ -63,7 +64,7 @@ export function fullGuide(root: string, opts: { allowWrite: boolean; allowComman
 - get_download_link：【整文件下载】拿 HTTP 直链，curl 一次下完任意大文件（dwg/docx/pdf/zip），支持断点续传；同时给出 PUT 上传链接
 - file_info：文件大小、修改时间、SHA-256 校验
 - read_binary：按字节读取任意文件（base64，每次≤4MB），直链用不了时的备选
-- request_folder_access / list_folder_access / revoke_folder_access：临时访问工作区以外的文件夹（默认只读，可申请写入；用户批准并决定时长，到期自动收回，再申请即可延长）
+- request_folder_access / list_folder_access / revoke_folder_access：访问工作区以外的文件夹（默认读写；用户批准并决定时长，到期自动收回；有效期内不要重复申请）
 - write_file / edit_file / delete_path / move_path：修改
 - run_command：运行命令
 - get_diagnostics：编辑器错误和警告（仅 VS Code 版有；灵桥小球版请用 run_command 跑编译/检查命令）

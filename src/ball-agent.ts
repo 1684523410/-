@@ -42,6 +42,7 @@ async function main() {
     allowWrite: c.allowWrite !== false, allowCommand: c.allowCommand !== false,
     approveWrite: !!c.approveWrite, approveCommand: c.approveCommand !== false,
     commandTimeoutSec: c.commandTimeoutSec || 120,
+    grantsFile: path.join(dataDir, "grants.json"),
     host: {
       log,
       approve: (kind, summary) => new Promise((ok) => { const id = ++seq; pending.set(id, (m) => ok(!!m.ok)); send({ t: "approve", id, kind, summary }); }),
