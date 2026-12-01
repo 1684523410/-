@@ -18,18 +18,18 @@ export function readProjectRules(root: string, max = 12000): { file: string; tex
   return undefined;
 }
 
-export function shortInstructions(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string }) {
+export function shortInstructions(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string; windows?: string }) {
   const win = process.platform === "win32";
   const rules = readProjectRules(root);
   return [
     `你通过「灵桥 Lingo Bridge」连接到用户本地电脑上的 VS Code 工作区。根目录: ${root}；系统: ${win ? "Windows" : process.platform}；命令行: ${win ? "PowerShell（用 ; 分隔命令，不要用 &&；路径用反斜杠或引号包起来）" : "bash"}。`,
-    `开始任何任务前，先调用 get_usage_guide 读一遍完整使用说明（只需一次）。所有路径都相对于工作区根目录。需要研究根目录以外的文件夹时，用 request_folder_access 申请（默认读写，用户弹窗批准并决定时长），批准后用绝对路径访问；同一文件夹及其子文件夹有效期内只申请一次；不要用命令行绕过。${opts.grants ? `\n当前已授权、可直接用绝对路径访问的外部文件夹：${opts.grants}（不要重复申请）。` : ""}`,
+    `开始任何任务前，先调用 get_usage_guide 读一遍完整使用说明（只需一次）。所有路径都相对于工作区根目录。需要研究根目录以外的文件夹时，用 request_folder_access 申请（默认读写，用户弹窗批准并决定时长），批准后用绝对路径访问；同一文件夹及其子文件夹有效期内只申请一次；不要用命令行绕过。${opts.grants ? `\n当前已授权、可直接用绝对路径访问的外部文件夹：${opts.grants}（不要重复申请）。` : ""}${opts.windows !== undefined ? `\n还可以查看/操作用户批准的软件窗口：list_windows 找窗口 → request_window_access 申请（按程序授权，有效期内不重复申请）→ screenshot_window 看画面 → window_click / window_type / window_key / window_scroll / window_drag 操作（坐标用截图像素）。每次操作后重新截图确认结果。当前已授权：${opts.windows}。` : ""}`,
     `权限：写文件${opts.allowWrite ? "已开启" : "已关闭"}，运行命令${opts.allowCommand ? "已开启" : "已关闭"}。用户可能会在 VS Code 里弹窗审批你的操作，被拒绝时不要重复尝试，换个方式或询问用户。`,
     rules ? `本项目有规则文件 ${rules.file}，必须遵守，内容如下：\n${rules.text}` : `本项目没有规则文件（可建议用户运行“灵桥: 创建项目规则文件”）。`,
   ].join("\n");
 }
 
-export function fullGuide(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string }) {
+export function fullGuide(root: string, opts: { allowWrite: boolean; allowCommand: boolean; grants?: string; windows?: string }) {
   const win = process.platform === "win32";
   const rules = readProjectRules(root);
   return `# 灵桥 Lingo Bridge 使用说明（给 AI 看）
@@ -39,7 +39,7 @@ export function fullGuide(root: string, opts: { allowWrite: boolean; allowComman
 - 系统：${win ? "Windows" : process.platform}
 - run_command 使用：${win ? "Windows PowerShell 5.1。多条命令用 `;` 分隔（不支持 `&&`）；环境变量写 `$env:NAME`；输出已设为 UTF-8。" : "bash -lc"}
 - 写文件：${opts.allowWrite ? "允许" : "禁止"}；运行命令：${opts.allowCommand ? "允许" : "禁止"}
-- 已授权的外部文件夹：${opts.grants || "无"}
+- 已授权的外部文件夹：${opts.grants || "无"}${opts.windows !== undefined ? `\n- 已授权的软件窗口：${opts.windows}（工具：list_windows、request_window_access、screenshot_window、window_click、window_type、window_key、window_scroll、window_drag；坐标以最近一次截图像素为准，操作后重新截图确认；不要关闭窗口或做不可撤销的操作前不问用户）` : ""}
 
 ## 推荐工作流程
 1. **了解项目**：get_workspace_info（概况、项目类型、git 分支）→ list_directory / find_files → search_text 定位代码 → read_files 一次读多个相关文件。

@@ -11,6 +11,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import fg from "fast-glob";
 import { shortInstructions, fullGuide, readProjectRules } from "./guide";
+import type { Desktop } from "./desktop";
 
 export interface Host {
   /** Ask the user to approve a risky action. Resolve true to allow. */
@@ -41,9 +42,11 @@ export interface BridgeOptions {
   host: Host;
   /** Optional file to keep timed folder grants across restarts (updates, reconnects). */
   grantsFile?: string;
+  /** Optional (灵桥小球 only): see and operate windows of programs the user approved. */
+  desktop?: Desktop;
 }
 
-export const VERSION = "0.4.5";
+export const VERSION = "0.4.6";
 const GRANT_DEFAULT_MIN = 60;
 const GRANT_MAX_MIN = 1440;
 
@@ -133,7 +136,7 @@ export class Bridge {
   buildMcp(): McpServer {
     const o = this.o;
     const mcp = new McpServer({ name: "lingo-bridge", version: VERSION }, {
-      instructions: shortInstructions(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText() }),
+      instructions: shortInstructions(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText(), windows: o.desktop ? o.desktop.text() || "无" : undefined }),
     });
 
     const guard = async <T>(name: string, args: unknown, fn: () => Promise<T>) => {
@@ -151,7 +154,7 @@ export class Bridge {
       description: "【第一次使用必读】获取灵桥的完整使用说明：环境、推荐工作流程、规则、工具一览和本项目的规则文件。",
       inputSchema: {},
       annotations: { readOnlyHint: true },
-    }, async () => guard("get_usage_guide", {}, async () => text(fullGuide(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText() }))));
+    }, async () => guard("get_usage_guide", {}, async () => text(fullGuide(o.root, { allowWrite: o.allowWrite, allowCommand: o.allowCommand, grants: this.grantsText(), windows: o.desktop ? o.desktop.text() || "无" : undefined }))));
 
     mcp.registerTool("get_workspace_info", {
       description: "获取工作区概况：系统、命令行、根目录文件、识别出的项目类型、git 分支、规则文件。了解新项目时先调用。",
@@ -391,6 +394,8 @@ export class Bridge {
       if (!gs.length) return text("当前没有临时授权的文件夹。");
       return text(gs.map((g) => `${g.path}  ${g.write ? "读写" : "只读"}  ${fmtLeft(g)}${g.reason ? "  原因: " + g.reason : ""}`).join("\n"));
     }));
+
+    if (o.desktop) o.desktop.register(mcp, guard);
 
     mcp.registerTool("revoke_folder_access", {
       description: "收回临时授权。只在用户明确要求收回时调用，平时不要调用（到期会自动失效）。path 不填则收回全部。",
